@@ -5,3 +5,4 @@ face_recognition
 pyodbc
 pandas
 fpdf
+pytest

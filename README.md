@@ -59,35 +59,27 @@ The implementation provides a complete prototype across UI, application logic, f
 
 ## How It Works
 
-```text
-Teacher Login
-     |
-     v
-Student Management ---> Student Images + Azure SQL
-     |
-     v
-Start Attendance Session
-     |
-     v
-Check Schedule and Attendance Window
-     |
-     v
-Load Reference Face Encodings
-     |
-     v
-Capture Webcam Frames (OpenCV)
-     |
-     v
-Detect and Match Faces (face_recognition)
-     |
-     v
-Insert Unique Attendance Record (Azure SQL)
-     |
-     v
-Generate CSV and PDF Reports
+```mermaid
+flowchart TD
+    A[Teacher Login] --> B[Webcam Frame Capture]
+    B --> C[0.5x Frame Scaling & Face Detection]
+    C --> D[Compare vs Cached Reference Encodings]
+    D -->|distance < 0.50| E[Log Attendance - SQL Unique Index]
+    D -->|0.50 <= distance < 0.60| F[Log Borderline Review]
+    D -->|distance >= 0.60| G[Unknown]
+    E --> H[Generate CSV & PDF Reports]
 ```
 
-Student images are loaded from `student_images/` and converted into face encodings. During an active class window, webcam frames are scanned, faces are encoded, and the best match is accepted only when it is within the configured distance threshold.
+Student images are loaded from `student_images/` into an in-memory encoding cache (`attendance_core.py`). During an active class window, webcam frames are downscaled (`0.5x`), faces are encoded, and matches are routed by distance threshold (`< 0.50` match, `0.50–0.60` borderline review, `>= 0.60` unknown).
+
+## Measured Results
+
+Run `python benchmark.py --manifest manifest.csv --references student_images` to populate this table with your consented evaluation set:
+
+| Scale | Precision | Recall | FMR | Latency (ms/frame) |
+|---|---|---|---|---|
+| 1.0x | _run benchmark.py_ | _run benchmark.py_ | _run benchmark.py_ | _run benchmark.py_ |
+| 0.5x | _run benchmark.py_ | _run benchmark.py_ | _run benchmark.py_ | _run benchmark.py_ |
 
 ## Tech Stack
 

@@ -1,13 +1,17 @@
 import streamlit as st
 import cv2
 import os
-import numpy as np
-import face_recognition
 import pyodbc
-from datetime import datetime, time, timedelta
 import csv
 from fpdf import FPDF
-import pandas as pd
+
+from attendance_core import (
+    clear_encoding_cache,
+    get_active_subject,
+    load_reference_encodings,
+    process_frame,
+)
+from azure_database import DatabaseClient
 
 # === Admin Credentials ===
 admin_username = "teacher"
@@ -82,21 +86,14 @@ if st.session_state.logged_in:
     )
 
     try:
-        conn = pyodbc.connect(conn_str)
-        cursor = conn.cursor()
+        db = DatabaseClient.connect_with_retry(lambda: pyodbc.connect(conn_str))
+        db.migrate()
+        conn = db.conn
+        cursor = db.cursor
         st.success("✅ Connected to Database")
     except Exception as e:
         st.error(f"❌ Failed to connect to Database: {e}")
         st.stop()
-
-    cursor.execute("""
-    IF NOT EXISTS (SELECT * FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'students')
-    CREATE TABLE students (
-        student_id NVARCHAR(20) PRIMARY KEY,
-        name NVARCHAR(100)
-    )
-""")
-    conn.commit()
 
     # === Student Management ===
     st.subheader("👨‍🎓 Add / Remove / Modify Students")
@@ -144,46 +141,12 @@ if st.session_state.logged_in:
     # === Face Recognition Attendance ===
     st.subheader("📷 Start Webcam Attendance")
     if st.button("Start Attendance Session"):
-        subject = None
-        now = datetime.now()
-        today = now.strftime('%A')
-        current_time = now.time()
-
-        schedule = {
-            'Monday': [(time(8,15), time(9,30),'GS LAB'), (time(13,45), time(15,15),'PTSP'), (time(15,15), time(16,45),'LDICA')],
-            'Tuesday': [(time(8,15), time(9,0),'ECA'), (time(11,0), time(12,30),'ADC')],
-            'Wednesday': [(time(9,30), time(11,0),'EMTL'), (time(11,0), time(12,30),'LDICA'), (time(13,45), time(15,45),'LDICA LAB')],
-            'Thursday': [(time(9,30), time(11,30),'ECA LAB'), (time(13,45), time(15,45),'ADC LAB')],
-            'Friday': [(time(9,30), time(11,00),'ECA'), (time(11,00), time(12,30),'EMTL'), (time(13,45), time(15,15),'PTSP'), (time(17,15), time(18,45),'ADC')]
-        }
-
-        for start, end, subj in schedule.get(today, []):
-            # Allow attendance only within 15 minutes from class start
-            attendance_window_end = (datetime.combine(datetime.today(), start) + 
-                         timedelta(minutes=30)).time()
-            if start <= current_time <= attendance_window_end:
-                subject = subj
-                break
-        else:
-            st.warning("Attendance window closed.")
-            st.stop()
-
+        subject = get_active_subject()
         if subject is None:
-            st.warning("No class at this time.")
+            st.warning("Attendance window closed or no class at this time.")
             st.stop()
 
-        image_folder = 'student_images'
-        known_encodings = []
-        known_ids = []
-        for img_name in os.listdir(image_folder):
-            student_id = os.path.splitext(img_name)[0]
-            img_path = os.path.join(image_folder, img_name)
-            img = face_recognition.load_image_file(img_path)
-            enc = face_recognition.face_encodings(img)
-            if enc:
-                known_encodings.append(enc[0])
-                known_ids.append(student_id)
-
+        known_encodings, known_ids = load_reference_encodings("student_images")
         cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
         seen = set()
         stframe = st.empty()
@@ -196,38 +159,27 @@ if st.session_state.logged_in:
             ret, frame = cap.read()
             if not ret:
                 break
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            faces = face_recognition.face_locations(rgb)
-            encodings = face_recognition.face_encodings(rgb, faces)
-            threshold = 0.45  # Lower is stricter, adjust as needed
-            for (top, right, bottom, left), enc in zip(faces, encodings):
-                distances = face_recognition.face_distance(known_encodings, enc)
-                if len(distances) > 0:
-                    min_distance = np.min(distances)
-                    best_match_index = np.argmin(distances)
-                    if min_distance < threshold:
-                        student_id = known_ids[best_match_index]
-                        if student_id not in seen:
-                            cursor.execute("""
-                                SELECT COUNT(*) FROM attendance_logs
-                                WHERE student_id=? AND subject=? AND CAST(timestamp AS DATE)=CAST(GETDATE() AS DATE)
-                            """, (student_id, subject))
-                            already = cursor.fetchone()[0]
-                            if not already:
-                                cursor.execute("INSERT INTO attendance_logs (student_id, subject) VALUES (?, ?)", (student_id, subject))
-                                conn.commit()
-                                seen.add(student_id)
-                    else:
-                        student_id = "Unknown"
-                else:
-                    student_id = "Unknown"
-                cv2.rectangle(frame, (left, top), (right, bottom), (0,255,0), 2)
-                cv2.putText(frame, student_id, (left, top-10), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0,255,0), 2)
+
+            for res in process_frame(frame, known_encodings, known_ids, scale=0.5):
+                top, right, bottom, left = res["box"]
+                status = res["status"]
+                student_id = res["student_id"]
+
+                if status == "match" and student_id not in seen:
+                    db.log_attendance(student_id, subject)
+                    seen.add(student_id)
+                elif status == "review" and res["distance"] is not None:
+                    db.log_review(student_id, subject, res["distance"])
+
+                color = (0, 255, 0) if status == "match" else (0, 165, 255) if status == "review" else (0, 0, 255)
+                label = f"{student_id} (review)" if status == "review" else student_id
+                cv2.rectangle(frame, (left, top), (right, bottom), color, 2)
+                cv2.putText(frame, label, (left, top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2)
+
             stframe.image(frame, channels="BGR")
-            
+
         cap.release()
         cv2.destroyAllWindows()
-        ...
         st.success("✅ Attendance marked successfully.")
 
     # === Full CSV and PDF Summary Export ===
